@@ -1,11 +1,17 @@
 ## Interface: 16001
 ## Title: AlexIra
-## Notes: Acompanha os Ecos de selo da Ira Desatada e toca alertas por acúmulo.
+## Notes: Tracks Unsealed Wrath seal Echoes and plays alerts per stack.
+## Notes-esES: Sigue los Ecos de sello de Ira desatada y reproduce alertas por stack.
+## Notes-esMX: Sigue los Ecos de sello de Ira desatada y reproduce alertas por stack.
+## Notes-ptBR: Acompanha os Ecos de selo da Ira Desatada e toca alertas por acúmulo.
 ## Author: Alex
-## Version: 0.5.3
+## Version: 0.8.0
+## SavedVariables: AlexIraAccountDB
 ## SavedVariablesPerCharacter: AlexIraDB
 
+Locale.lua
 Data.lua
 Tracker.lua
 Interface.lua
+Twist.lua
 Core.lua

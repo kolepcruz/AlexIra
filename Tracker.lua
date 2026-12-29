@@ -19,7 +19,7 @@ function tracker:Set(seal, count, expires, estimated, audible)
     self.seal, self.count, self.expires, self.estimated = seal, count, expires, estimated
     self.highest = math.max(previous, count)
     if audible and count > previous then
-        addon.PlayAlert(seal, count)
+        addon.NotifyStacks(seal, count, previous)
     end
 end
 
@@ -30,8 +30,11 @@ function tracker:Observe(seal, count, expires, now, refresh, audible, estimated)
         expires = unchanged and self.expires or now + addon.echoDuration
     end
     if self.seal ~= seal or self.count ~= count or self.expires ~= expires or self.estimated ~= estimated then
-        if self.seal == seal and self.estimated and not estimated and count < self.count then
-            self.highest = math.min(self.highest, count)
+        -- A lower aura reading for the same seal either corrects an estimate
+        -- that ran ahead (no alert to replay) or, after a reading, means the
+        -- Echo was spent and built again, so its stacks alert once more.
+        if self.seal == seal and not estimated and count < self.count then
+            self.highest = math.min(self.highest, self.estimated and count or count - 1)
         end
         self:Set(seal, count, expires, estimated, audible)
         return true

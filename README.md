@@ -11,14 +11,46 @@ Indicador de Ira Desatada para paladinos no World of Warcraft: Forever 1.60.1. M
 5. Em **Estilo do indicador**, escolha um painel com texto ou um dos três estilos ilustrados descritos abaixo. Nos painéis, ajuste **Opacidade do fundo** de **1** (mais transparente) a **10** (opaco). Use os botões **Testar** para conferir a aparência de cada acúmulo.
 6. Marque **Mostrar timer de ataque branco** para ver o tempo até o próximo ataque com a arma da mão principal. Em **Barra de ataque branco** → **Mover barra**, arraste-a para a posição desejada. A posição **Livre** funciona com todos os estilos, mesmo sem um Eco ativo. Nos painéis com texto, você também pode escolher **Acima** ou **Abaixo**. A opção **Restaurar posição da barra** devolve a barra livre à posição inicial.
 7. **Buff nativo no indicador** vem ligado. O painel principal usa o mesmo visor do WoW que atualiza o ícone, as stacks e o tempo do Eco no jogador. Para ativar o ícone pequeno no alto da tela, marque **Mostrar buff separado** em `/alex`. As mudanças do visor nativo são aplicadas fora de combate.
-8. **Som de 3 sem espera** escolhe se o som toca quando a estimativa chega a três ou aguarda a confirmação ou o fim da janela de verificação.
+8. Em **Alerta de troca: acúmulos por selo**, escolha com quantos acúmulos cada selo avisa que é hora de trocar. O padrão é **1** para a Retidão e **3** para os outros.
 9. Em **Volume dos alertas**, ajuste de **0%** (mudo) a **100%**, em passos de 20%. O controle vale para todos os selos e para **Testar**, e fica salvo por personagem.
+10. Em **Language** (Idioma), ao lado de **Restaurar posição**, escolha **English**, **Español** ou **Português**. O padrão é inglês. A escolha vale para todos os personagens da conta e é aplicada ao recarregar a interface.
+11. Em **Macro de troca de selos**, no fim de `/alex`, escolha até três selos em ordem para **Chefe**, **PvE** e **PvP**. Use **Pegar macro** e solte a macro numa barra de ações.
 
 Por padrão, o alerta de proc do Choque Sagrado toca ao atingir três acúmulos. Os dois primeiros ficam em silêncio. O alerta reforçado combina o som nativo (SoundKit 23287) com um toque original mais audível. O menu também oferece o proc nativo sozinho. Os alertas usam o canal principal do WoW.
 
 Os Ecos de Comando, Retidão, Sabedoria, Luz, Justiça e Fúria têm alertas independentes. O Eco fica visível até ser consumido ou expirar. Ao trocar o selo ativo, o contador continua mostrando o Eco que você armazenou.
 
-O visor nativo mostra o Eco enquanto a aura estiver ativa, mesmo quando as stacks estão protegidas para o código do addon. Se o visor nativo estiver indisponível ou for desligado, o painel pode mostrar **Estimativa**. Os sons usam a leitura da aura quando disponível para o addon. Com **Som de 3 sem espera** ligado e a leitura protegida, uma esquiva ou um erro pode fazer o som tocar cedo.
+O visor nativo mostra o Eco enquanto a aura estiver ativa, mesmo quando as stacks estão protegidas para o código do addon. Se o visor nativo estiver indisponível ou for desligado, o painel pode mostrar **Estimativa**. Os sons usam a leitura da aura quando disponível para o addon.
+
+## Atualização 0.8.0
+
+- **Alerta de troca por selo.** Ao alternar selos, o som de troca toca com um acúmulo de Retidão e três de Comando. Mude em **Alerta de troca: acúmulos por selo**. Se o selo estiver **Sem som** nesse acúmulo, toca o proc do Choque Sagrado.
+- **Erros e esquivas.** O contador espera o resultado do golpe em vez de somar um acúmulo na hora, e aceita resultados que chegam junto com o golpe. A opção **Som de 3 sem espera** foi removida.
+- **Em grupo**, só o Eco conta como acúmulo. Se o jogo esconder o Eco do addon, a contagem volta a ser uma estimativa e pode incluir um golpe que errou.
+- **Selos de um golpe em grupo** ganham uma interrogação em vez do visto: o golpe foi dado, mas o addon não sabe se acertou. Confira o efeito no alvo.
+- **Ícones.** Um ícone que o cliente ainda não carregou é tentado de novo. A macro com abertura diz qual selo mostrar, para não ficar sem ícone. Em combate, o selo ativo aparece também sem acúmulos quando o addon consegue saber que não há Eco.
+
+## Atualização 0.7.0
+
+Nova **macro de troca de selos** para a Ira Desatada. O AlexIra mantém a macro de personagem `AlexIraTwist`, um `/castsequence` com os selos do perfil na ordem escolhida. O primeiro selo do perfil é o selo para começar a luta: fora de combate, a macro lança esse selo, e com ele ativo segue a ordem. Assim, cada clique lança o selo para o qual você deve trocar. Aperte quando o indicador mostrar **Troque o selo**. O perfil é escolhido sozinho: **Chefe** em lutas contra chefes, **PvP** em campos de batalha, arenas e contra jogadores, e **PvE** no resto. A macro só muda fora de combate; em combate, ela segue a ordem que tinha. Lance os selos só por ela, ou a ordem se perde até o fim da luta. A macro não decide a hora da troca, porque não enxerga os acúmulos nem o tempo do golpe.
+
+Os selos do Cruzado, da Sabedoria e da Luz só precisam de um golpe por luta, porque o efeito continua sendo renovado no alvo. Eles entram só na primeira volta; depois, a macro alterna os outros selos. Exemplo: com Comando, Cruzado e Retidão no perfil **Chefe**, comece a luta com o Comando. O primeiro clique em combate lança o Cruzado. Quando ele acerta o alvo, um som toca e o próximo selo da faixa pisca: troque. A sequência fica Cruzado, Retidão, Comando, Retidão, Comando... até o fim da luta. O som é o de três acúmulos do selo, ou o proc do Choque Sagrado para o Cruzado. A Justiça continua no ciclo. A macro com essa abertura pode mostrar o erro "feitiço não está pronto" no primeiro clique; é normal.
+
+Abaixo do indicador, uma faixa mostra a sequência do perfil como uma pequena máquina de estados: o selo ativo tem borda dourada, o próximo que a macro vai lançar tem borda branca e pisca quando é hora de trocar (Eco com três, ou o golpe do Cruzado, da Sabedoria ou da Luz), e um ícone apagado no fim indica a volta ao primeiro selo do ciclo. Os selos de um golpe ganham um visto depois de acertar o alvo na luta. A faixa aparece em combate, com um selo da sequência ativo ou com `/alex` aberto, e pode ser desligada em **Mostrar a sequência abaixo do indicador**.
+
+Correções da contagem estimada:
+
+- Golpes contra alvos evadindo ou imunes, e golpes desviados, não contam mais como acerto.
+- Um selo reaplicado em combate é reconhecido, então o addon percebe quando ele sai.
+- No mundo aberto, quando outra pessoa também ataca o seu alvo, as reações dela não contam mais como suas.
+- Os alertas de 1, 2 e 3 acúmulos voltam a tocar quando o Eco é gasto e montado de novo.
+- O indicador mostra **Troque o selo** com três stacks mesmo quando a contagem nativa está protegida.
+- O visor nativo volta a ser tentado algumas vezes quando falha, em vez de esperar um `/reload`.
+- Passe o mouse sobre **Volume dos alertas** para ver se este cliente consegue baixar o volume dos sons do jogo.
+
+## Atualização 0.6.0
+
+O AlexIra agora fala inglês, espanhol e português, com inglês como padrão. Escolha o idioma em **Language**, ao lado de **Restaurar posição** em `/alex`; o addon oferece recarregar a interface para aplicar. Os nomes dos selos usam os do jogo quando o cliente está no mesmo idioma. Reinicie o cliente ao atualizar, pois o addon tem um arquivo novo.
 
 ## Atualização 0.5.3
 

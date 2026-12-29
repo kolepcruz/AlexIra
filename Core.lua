@@ -7,6 +7,10 @@ local talentKnown, isPaladin, pendingSwing
 local echoRevision, lastEchoSignal, lastAuraSignal = 0, -math.huge, -math.huge
 local echoByName, spellNames = {}, {}
 local feedbackWindow, burstGap = 1.25, 0.15
+-- How long a target stays "contested" after a hit reaction that was not ours,
+-- and how late our own reaction may still arrive after the feedback window.
+local contestedHold, lateFeedback = 6, 0.5
+local contestedUntil = -math.huge
 local holyAttacks = { [1866] = true, [20271] = true, [20467] = true }
 local holyAttackNames, lastHolyAttack = {}, -math.huge
 local swingTimer = {}
@@ -113,8 +117,6 @@ local function HolyAttackNear(swing, deadline)
 end
 
 local function AcceptEcho(seal, count, expires, now, refresh, audible, estimated)
-    local swing = RecentSwing(now)
-    if count == addon.maxStacks and swing and swing.seal == seal and swing.alertedMax then audible = false end
     if tracker:Observe(seal, count, expires, now, refresh, audible, estimated) then
         echoRevision, lastEchoSignal, lastAuraSignal = echoRevision + 1, now, now
     end
@@ -270,6 +272,10 @@ end
 
 local function SharedTargetFeedback()
     if IsInGroup and public(IsInGroup()) ~= false then return true end
+    -- UNIT_COMBAT does not name the attacker. Once someone else has been seen
+    -- hitting the target, its hit reactions cannot be credited to the player.
+    if GetTime() < contestedUntil then return true end
+    if UnitIsTapDenied and public(UnitIsTapDenied("target")) == true then return true end
     if IsInInstance then
         local _, instanceType = IsInInstance()
         instanceType = public(instanceType)
@@ -278,18 +284,8 @@ local function SharedTargetFeedback()
     return false
 end
 
-function addon.GetSwingProjection(now)
-    local swing = RecentSwing(now)
-    if not swing or swing.finished or swing.revision ~= echoRevision or SwingWasAvoided(swing) then
-        return nil
-    end
-    local count = tracker:CountAfterHit(swing.seal, now)
-    if count == 0 then return {} end
-    return { seal = swing.seal, count = count, expires = swing.at + addon.echoDuration, estimated = true }
-end
-
 function addon.GetEchoView(now)
-    if not addon.db.preferBuffCount then return addon.GetSwingProjection(now) or tracker end
+    if not addon.db.preferBuffCount then return tracker end
     if echoSeal then
         local native = ReadEchoNumber()
         local secret = issecretvalue and issecretvalue(native)
@@ -302,21 +298,40 @@ function addon.GetEchoView(now)
             end
         end
     end
-    if echoReadable and tracker.seal then return tracker end
-    return addon.GetSwingProjection(now) or tracker
+    return tracker
+end
+
+-- Tells the twist strip about a swing, once per swing. On a shared target it
+-- is only known that the swing was made, not that it hit.
+local function NoteTwistHit(swing)
+    if swing.twistNoted or not addon.TwistOnHit then return end
+    swing.twistNoted = true
+    addon.TwistOnHit(swing.seal, not swing.sharedTarget)
 end
 
 local function FinishSwing(swing, now, landed)
     if swing.finished then return end
     swing.finished = true
-    if swing.revision ~= echoRevision or SwingWasAvoided(swing) then return end
+    if SwingWasAvoided(swing) then return end
+    NoteTwistHit(swing)
+    if swing.revision ~= echoRevision then return end
     if swing.sharedTarget and RefreshEcho(nil, true) then return end
     if echoReadable then return end
+    -- On a shared target only the Echo itself counts, unless the game hides it.
+    if swing.sharedTarget and not addon.EchoHidden(swing.seal) then return end
     local previous = tracker.seal
-    tracker:Hit(swing.seal, now, swing.at, not swing.alertedMax)
+    tracker:Hit(swing.seal, now, swing.at, true)
     if landed and previous and previous ~= swing.seal and previous == echoSeal then RetireEcho() end
     echoRevision, lastEchoSignal = echoRevision + 1, now
 end
+
+-- Reactions where the swing did not reach the target, so no seal can proc.
+local avoided = { MISS = true, DODGE = true, PARRY = true, EVADE = true, IMMUNE = true,
+    DEFLECT = true, REFLECT = true, RESIST = true }
+-- A full block or an absorb still connects with the target.
+local connected = { WOUND = true, BLOCK = true, ABSORB = true }
+-- The latest reaction seen while no swing was waiting for one.
+local earlyReaction
 
 local function RecordSwing(now)
     if not activeSeal or not talentKnown or now >= sealExpires then return end
@@ -331,11 +346,19 @@ local function RecordSwing(now)
         sharedTarget = SharedTargetFeedback(),
     }
     pendingSwing = swing
+    -- The result can also arrive just before the swing event.
+    local early = earlyReaction
+    earlyReaction = nil
+    if early and now - early.at <= burstGap and not swing.sharedTarget then
+        swing.reactions = 1
+        if avoided[early.action] then swing.avoidedAt = now end
+    end
+    -- On a shared target a miss cannot be told from a hit, so note it now.
+    if swing.sharedTarget then NoteTwistHit(swing) end
     RefreshEcho(nil, true)
-    if addon.db.instantMaxAlert and not echoReadable and swing.revision == echoRevision and tracker.count ~= addon.maxStacks
-        and tracker:CountAfterHit(swing.seal, now) == addon.maxStacks then
-        swing.alertedMax = true
-        addon.PlayAlert(swing.seal, addon.maxStacks)
+    if swing.reactions and connected[early.action] and not HolyAttackNear(swing, now) then
+        FinishSwing(swing, now, true)
+        return
     end
     C_Timer.After(0.12, function()
         if pendingSwing ~= swing or swing.finished then return end
@@ -350,17 +373,38 @@ local function RecordSwing(now)
     end)
 end
 
-local outcomes = { WOUND = true, MISS = true, DODGE = true, PARRY = true }
+local function MarkContested(now)
+    -- A Holy attack can add a physical reaction of the player's own.
+    if now - lastHolyAttack <= feedbackWindow then return end
+    contestedUntil = now + contestedHold
+end
+
 local function RecordFeedback(unit, action, school)
-    local swing = pendingSwing
-    if not swing or swing.finished or swing.targetChanged or swing.sharedTarget
-        or public(unit) ~= "target" or public(school) ~= 1 then return end
+    if public(unit) ~= "target" or public(school) ~= 1 then return end
     action = public(action)
-    if not outcomes[action] then return end
+    if not avoided[action] and not connected[action] then return end
     local now = GetTime()
-    local elapsed = now - swing.at
-    -- Forever sends the target's hit reaction after the player's swing event.
-    if elapsed < 0.25 or elapsed > feedbackWindow then return end
+    local swing = pendingSwing
+    local elapsed = swing and now - swing.at
+    if swing and swing.targetChanged then return end
+    -- A reaction outside any swing of ours, or a second one for the same
+    -- swing, came from someone else hitting the target.
+    if not swing or elapsed > feedbackWindow + lateFeedback then
+        local reaction = { at = now, action = action }
+        earlyReaction = reaction
+        C_Timer.After(burstGap, function()
+            -- No swing of ours claimed it.
+            if earlyReaction ~= reaction then return end
+            earlyReaction = nil
+            MarkContested(now)
+        end)
+        return
+    end
+    swing.reactions = (swing.reactions or 0) + 1
+    if swing.reactions > 1 then MarkContested(now) end
+    if swing.finished or swing.sharedTarget or elapsed > feedbackWindow then return end
+    -- An early hit next to a Holy attack may be that attack's own.
+    if connected[action] and elapsed < 0.25 and HolyAttackNear(swing, now) then return end
     -- UNIT_COMBAT names the mob, not its attacker. In shared combat the
     -- player's own swing and Echo aura are the sources the addon can use.
     if SharedTargetFeedback() then
@@ -368,13 +412,30 @@ local function RecordFeedback(unit, action, school)
         swing.avoidedAt = nil
         return
     end
-    if action ~= "WOUND" then
+    if avoided[action] then
         swing.avoidedAt = swing.avoidedAt or now
         return
     end
     if SwingWasAvoided(swing) then return end
     RefreshEcho(nil, true)
     FinishSwing(swing, now, true)
+end
+
+local function NoteSealAuras(update)
+    for _, aura in ipairs(public(update and update.addedAuras) or {}) do
+        aura = public(aura)
+        local seal = type(aura) == "table" and addon.sealByCast[public(aura.spellId)]
+        local instance = seal and public(aura.auraInstanceID)
+        if instance then
+            local expires = public(aura.expirationTime)
+            if not expires or expires == 0 then expires = GetTime() + 30 end
+            activeSeal, sealExpires, sealInstance = seal, expires, instance
+        end
+    end
+end
+
+function addon.GetActiveSeal()
+    if activeSeal and GetTime() < sealExpires then return activeSeal, sealExpires end
 end
 
 local function SyncPlayer()
@@ -416,7 +477,7 @@ frame:SetScript("OnEvent", function(self, event, ...)
         self:RegisterUnitEvent("UNIT_AURA", "player")
         self:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
         if C_EventUtils.IsEventValid("UNIT_ATTACK_SPEED") then self:RegisterUnitEvent("UNIT_ATTACK_SPEED", "player") end
-        for _, name in ipairs({ "PLAYER_ENTERING_WORLD", "PLAYER_TARGET_CHANGED", "PLAYER_REGEN_ENABLED",
+        for _, name in ipairs({ "PLAYER_ENTERING_WORLD", "PLAYER_TARGET_CHANGED", "PLAYER_REGEN_ENABLED", "PLAYER_REGEN_DISABLED",
             "PLAYER_DEAD", "PLAYER_LEAVE_COMBAT", "PLAYER_SWING", "UNIT_COMBAT", "TRAIT_CONFIG_UPDATED",
             "PLAYER_TALENT_UPDATE" }) do
             if C_EventUtils.IsEventValid(name) then self:RegisterEvent(name) end
@@ -424,14 +485,22 @@ frame:SetScript("OnEvent", function(self, event, ...)
         C_Timer.After(0.3, SyncPlayer)
     elseif event == "UNIT_AURA" then
         local _, update = ...
-        RefreshEcho(public(update), true)
+        update = public(update)
+        -- Removals are handled first, so a recast seal's new aura replaces the old one.
+        RefreshEcho(update, true)
+        NoteSealAuras(update)
         if public(InCombatLockdown()) == false then RefreshActiveSeal() end
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         local _, _, spell = ...
         spell = public(spell)
         local seal = addon.sealByCast[spell]
         local now = GetTime()
-        if seal then activeSeal, sealExpires, sealInstance = seal, now + 30, nil end
+        if seal then
+            -- The seal's aura may already have been seen; keep its instance.
+            if seal ~= activeSeal then sealInstance = nil end
+            activeSeal, sealExpires = seal, now + 30
+            if addon.TwistOnSealCast then addon.TwistOnSealCast() end
+        end
         if spell and (holyAttacks[spell] or holyAttackNames[SpellName(spell)]) then
             lastHolyAttack = now
         end
@@ -451,6 +520,7 @@ frame:SetScript("OnEvent", function(self, event, ...)
         RecordFeedback(unit, action, school)
     elseif event == "PLAYER_TARGET_CHANGED" then
         if pendingSwing then pendingSwing.targetChanged = true end
+        contestedUntil, earlyReaction = -math.huge, nil
     elseif event == "PLAYER_DEAD" then
         swingTimer.at = nil
         StopSwingTimer()

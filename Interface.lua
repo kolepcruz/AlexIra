@@ -1,8 +1,13 @@
 local _, addon = ...
+local L = addon.L
 
 local display, swingBar, selectedSeal, optionsID, preview
 local buffView, buffToggle, nativeIndicator
 local nativeStyles = {}
+-- Failed native displays are retried a few times with growing waits. Each try
+-- leaves a hidden frame behind, since WoW frames cannot be destroyed.
+local nativeFailures = {}
+local nativeRetryDelay, nativeMaxTries = 10, 5
 local moving = false
 local movingSwing, draggingSwing, swingPreviewUntil = false, false, 0
 local solid = "Interface\\Buttons\\WHITE8X8"
@@ -18,9 +23,9 @@ local prismEffects = {
         crop = { 0, 1, 42 / 256, 214 / 256 } },
 }
 local prismEffectOptions = {
-    { id = "fire", label = "Asas em chamas" },
-    { id = "wings", label = "Asas douradas" },
-    { id = "none", label = "Sem efeito" },
+    { id = "fire", label = "EFFECT_FIRE" },
+    { id = "wings", label = "EFFECT_WINGS" },
+    { id = "none", label = "EFFECT_NONE" },
 }
 
 local layouts = {
@@ -89,13 +94,9 @@ local layouts = {
     },
 }
 
-local function SealTexture(seal)
-    return addon.Public(C_Spell.GetSpellTexture(seal.spell)) or 134400
-end
-
 local function PaintCharges(face, seal, count, nativeOnly)
     local red, green, blue = unpack(seal.color)
-    local ready = count == addon.maxStacks
+    local ready = count >= addon.SwapAt(seal)
     if ready then
         face:SetBackdropBorderColor(1, 0.78, 0.36)
         face.count:SetTextColor(1, 0.86, 0.50)
@@ -139,8 +140,8 @@ local function RenderSwingTimer(now)
     local remaining = counting and math.max(0, timer.endsAt - now)
     local progress = remaining and math.max(0, 1 - remaining / timer.period)
     swingBar.progress:SetValue(progress or (sample and 0.55 or 0))
-    swingBar.time:SetText(movingSwing and "Arraste" or (remaining and string.format("%.1f s", remaining)
-        or (sample and "Prévia" or "")))
+    swingBar.time:SetText(movingSwing and L.SWING_DRAG or (remaining and string.format("%.1f s", remaining)
+        or (sample and L.SWING_PREVIEW or "")))
     swingBar.flash:SetShown(flash == true)
     if flash then
         swingBar:SetBackdropBorderColor(1, 0.82, 0.4)
@@ -152,6 +153,15 @@ local function RenderSwingTimer(now)
     swingBar:Show()
 end
 
+-- In combat the active seal shows with no stacks. Over the native display it
+-- only does so when the Echo is known to be absent, or both would overlap.
+local function IdleState(nativeShown)
+    if addon.Public(InCombatLockdown()) ~= true then return end
+    local seal, expires = addon.GetActiveSeal()
+    if not seal or (nativeShown and addon.EchoHidden(seal)) then return end
+    return { seal = seal, count = 0, expires = expires, idle = true }
+end
+
 function addon.Render()
     if not display then return end
     local tracker, now = addon.tracker, GetTime()
@@ -161,18 +171,20 @@ function addon.Render()
         preview = nil
     end
     RenderSwingTimer(now)
+    local idle = not live.seal and not preview and not moving
+        and IdleState(nativeIndicator ~= nil) or nil
     if nativeIndicator then
         local showLive = not (preview or moving)
         if nativeIndicator.showLive ~= showLive
             and pcall(nativeIndicator.host.SetAlpha, nativeIndicator.host, showLive and 1 or 0) then
             nativeIndicator.showLive = showLive
         end
-        if nativeIndicator.showLive then
+        if nativeIndicator.showLive and not idle then
             display:Hide()
             return
         end
     end
-    local state = preview or (live.seal and live)
+    local state = preview or (live.seal and live) or idle
     if not state and not moving then
         display.readySince = nil
         display:Hide()
@@ -188,14 +200,14 @@ function addon.Render()
     local count = state and state.count or 0
     local layout = layouts[display.style]
     local face = display.face
+    display:SetAlpha(state and state.idle and 0.5 or 1)
     if layout.lightStages then
         if state and state.nativeOnly and tracker.seal == seal then count = tracker.count or 0 end
         count = math.max(1, count)
         for stage, art in ipairs(face.lightStages) do art:SetShown(stage <= count) end
         if face.sealIcon then
             if face.spell ~= seal.spell then
-                face.spell = seal.spell
-                face.sealIcon:SetTexture(SealTexture(seal))
+                face.spell = addon.SetSealIcon(face.sealIcon, seal) and seal.spell or nil
             end
             face.sealIcon:SetShown(addon.db.showPrismSeal)
         end
@@ -203,11 +215,16 @@ function addon.Render()
         return
     end
     local nativeOnly = state and state.nativeOnly == true
-    local ready = count == addon.maxStacks
+    -- A secret native count still shows as text, but the tracker's count
+    -- decides the 3-stack state when it follows the same seal.
+    if nativeOnly and tracker.seal == seal then count = tracker.count or 0 end
+    local ready = count >= addon.SwapAt(seal)
+    if not face.iconReady or face.spell ~= seal.spell then
+        face.iconReady = addon.SetSealIcon(face.icon, seal)
+    end
     local changedSeal = face.spell ~= seal.spell
     if changedSeal then
         face.spell = seal.spell
-        face.icon:SetTexture(SealTexture(seal))
         face.title:SetText(addon.SealName(seal))
     end
     if changedSeal or face.lastCount ~= count or face.nativeOnly ~= nativeOnly then
@@ -230,13 +247,14 @@ function addon.Render()
         display.art:SetAlpha(layout.idleAlpha + (0.79 - layout.idleAlpha) * count / addon.maxStacks)
     end
     if preview then
-        face.status:SetText(preview.appearance and "Prévia do indicador" or "Teste de alerta")
+        face.status:SetText(preview.appearance and L.STATUS_PREVIEW or L.STATUS_TEST)
     elseif state then
         local remaining = math.max(0, state.expires - now)
-        local prefix = state.estimated and "Estimativa · " or (ready and "Troque o selo · " or "Buff · ")
-        face.status:SetText(string.format("%s%.1f s", prefix, remaining))
+        local prefix = state.idle and L.STATUS_IDLE or ready and L.STATUS_SWAP
+            or (state.estimated and L.STATUS_ESTIMATE or L.STATUS_BUFF)
+        face.status:SetText(string.format("%s · %.1f s", prefix, remaining))
     else
-        face.status:SetText("Arraste para mover")
+        face.status:SetText(L.STATUS_DRAG)
     end
     display:Show()
 end
@@ -499,7 +517,7 @@ local function BuildSwingBar()
         PreviewSwingBar()
     end)
     swingBar:SetBackdrop({ bgFile = solid, edgeFile = solid, edgeSize = 1 })
-    swingBar.title = Label(swingBar, "GameFontHighlightSmall", "Ataque branco", 7, -4)
+    swingBar.title = Label(swingBar, "GameFontHighlightSmall", L.SWING_TITLE, 7, -4)
     swingBar.time = swingBar:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     swingBar.time:SetPoint("TOPRIGHT", -7, -4)
 
@@ -587,7 +605,7 @@ end
 
 local function BuildSwingAppearance(panel)
     local dropdown = Dropdown(panel, 177, 245, -20)
-    dropdown:OverrideText("Barra de ataque branco")
+    dropdown:OverrideText(L.SWING_MENU)
     dropdown:SetupMenu(function(_, menu)
         local function AddChoice(label, setting, value)
             menu:CreateRadio(label, function()
@@ -599,14 +617,14 @@ local function BuildSwingAppearance(panel)
                 PreviewSwingBar()
             end)
         end
-        menu:CreateTitle("Posição")
-        AddChoice("Acima", "swingTimerPosition", "above")
-        AddChoice("Abaixo", "swingTimerPosition", "below")
-        AddChoice("Livre", "swingTimerPosition", "free")
-        menu:CreateTitle("Espessura")
-        AddChoice("Grossa", "swingTimerThickness", "thick")
-        AddChoice("Fina", "swingTimerThickness", "thin")
-        menu:CreateButton(movingSwing and "Concluir movimento" or "Mover barra", function()
+        menu:CreateTitle(L.POSITION)
+        AddChoice(L.ABOVE, "swingTimerPosition", "above")
+        AddChoice(L.BELOW, "swingTimerPosition", "below")
+        AddChoice(L.FREE, "swingTimerPosition", "free")
+        menu:CreateTitle(L.THICKNESS)
+        AddChoice(L.THICK, "swingTimerThickness", "thick")
+        AddChoice(L.THIN, "swingTimerThickness", "thin")
+        menu:CreateButton(movingSwing and L.FINISH_MOVE or L.MOVE_BAR, function()
             if movingSwing then
                 FinishSwingMove()
             else
@@ -617,7 +635,7 @@ local function BuildSwingAppearance(panel)
             end
             PreviewSwingBar()
         end)
-        menu:CreateButton("Restaurar posição da barra", function()
+        menu:CreateButton(L.RESET_BAR, function()
             FinishSwingMove()
             addon.db.swingTimerPosition = "free"
             addon.db.swingTimerAnchor = nil
@@ -628,11 +646,11 @@ local function BuildSwingAppearance(panel)
 end
 
 local function BuildStyleOption(panel)
-    Label(panel, "GameFontNormal", "Estilo do indicador", 24, -367)
+    Label(panel, "GameFontNormal", L.STYLE, 24, -367)
     local dropdown = Dropdown(panel, 186, 24, -387)
     dropdown:SetupMenu(function(_, menu)
         for _, style in ipairs(addon.styles) do
-            menu:CreateRadio(style.name, function(id)
+            menu:CreateRadio(L[style.name], function(id)
                 return addon.db.indicatorStyle == id
             end, function(id)
                 if addon.db.indicatorStyle == id then return end
@@ -654,11 +672,11 @@ local function BuildStyleOption(panel)
                 end)
                 option:SetSelectionIgnored()
             end
-            AddOption("Ícone do selo no escudo", "showPrismSeal")
-            AddOption("Cores de semáforo", "prismTrafficColors")
-            local effects = menu:CreateButton("Efeito com 3 stacks")
+            AddOption(L.PRISM_SEAL_ICON, "showPrismSeal")
+            AddOption(L.PRISM_TRAFFIC, "prismTrafficColors")
+            local effects = menu:CreateButton(L.PRISM_EFFECT)
             for _, effect in ipairs(prismEffectOptions) do
-                local option = effects:CreateRadio(effect.label, function(id)
+                local option = effects:CreateRadio(L[effect.label], function(id)
                     return addon.db.prismEffect == id
                 end, function(id)
                     addon.db.prismEffect = id
@@ -694,8 +712,8 @@ local function MakeSlider(panel, x, y, width, minimum, maximum, step)
 end
 
 local function BuildOpacityOption(panel)
-    Label(panel, "GameFontNormal", "Opacidade do fundo", 234, -367)
-    Label(panel, "GameFontHighlightSmall", "1 mais transparente, 10 opaco", 234, -413)
+    Label(panel, "GameFontNormal", L.OPACITY, 234, -367)
+    Label(panel, "GameFontHighlightSmall", L.OPACITY_HINT, 234, -413)
     local valueLabel = Label(panel, "GameFontHighlight", "", 385, -391)
     local slider = MakeSlider(panel, 234, -385, 137, 1, 10, 1)
     slider:SetValue(addon.db.backgroundOpacity)
@@ -710,13 +728,58 @@ local function BuildOpacityOption(panel)
 end
 
 local function BuildVolumeOption(panel)
-    Label(panel, "GameFontNormal", "Volume dos alertas", 185, -205)
+    Label(panel, "GameFontNormal", L.VOLUME, 185, -205)
     local valueLabel = Label(panel, "GameFontHighlight", addon.db.alertVolume .. "%", 386, -205)
     local slider = MakeSlider(panel, 302, -199, 74, 0, 100, addon.volumeStep)
     slider:SetValue(addon.db.alertVolume)
     slider:SetScript("OnValueChanged", function(_, value)
         addon.db.alertVolume = value
         valueLabel:SetText(value .. "%")
+    end)
+    slider:SetScript("OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:SetText(L.VOLUME)
+        GameTooltip:AddLine(L.VOLUME_TIP, 1, 1, 1, true)
+        if not addon.kitVolumeSupported then
+            GameTooltip:AddLine(L.VOLUME_KIT_NOTE, 1, 0.82, 0.35, true)
+        end
+        GameTooltip:Show()
+    end)
+    slider:SetScript("OnLeave", function() GameTooltip:Hide() end)
+end
+
+local function BuildLanguageOption(panel)
+    local dropdown = Dropdown(panel, 150, 340, -330)
+    local function ShowChoice()
+        for _, language in ipairs(addon.languages) do
+            if language.id == addon.account.language then
+                dropdown:OverrideText(L.LANGUAGE .. ": " .. language.name)
+            end
+        end
+    end
+    ShowChoice()
+    dropdown:SetupMenu(function(_, menu)
+        for _, language in ipairs(addon.languages) do
+            menu:CreateRadio(language.name, function(id)
+                return addon.account.language == id
+            end, function(id)
+                if addon.account.language == id then return end
+                addon.account.language = id
+                ShowChoice()
+                -- Labels are built once, so a new language needs a reload.
+                if id == addon.language then return end
+                StaticPopupDialogs.ALEXIRA_RELOAD = {
+                    text = addon.Translate(id, "RELOAD_PROMPT"),
+                    button1 = addon.Translate(id, "RELOAD_NOW"),
+                    button2 = addon.Translate(id, "RELOAD_LATER"),
+                    OnAccept = ReloadUI,
+                    timeout = 0,
+                    whileDead = true,
+                    hideOnEscape = true,
+                }
+                StaticPopup_Show("ALEXIRA_RELOAD")
+            end, language.id)
+        end
     end)
 end
 
@@ -760,8 +823,8 @@ local function BindBuffFace(button, layout)
     face:SetBackdropBorderColor(0.50, 0.36, 0.19)
     face:SetBackdropColor(0.17, 0.18, 0.19, addon.db.backgroundOpacity / 10)
     button:SetIcon(face.icon)
-    if not pcall(button.SetSpellName, button, face.title) then face.title:SetText("Eco do selo") end
-    if not pcall(button.SetDurationText, button, face.status) then face.status:SetText("Buff") end
+    if not pcall(button.SetSpellName, button, face.title) then face.title:SetText(L.ECHO_FALLBACK) end
+    if not pcall(button.SetDurationText, button, face.status) then face.status:SetText(L.STATUS_BUFF) end
     BindBuffCharges(button, face, layout.charges)
     return face
 end
@@ -859,6 +922,8 @@ local function CreateBuffDisplay(layout)
         and (not layout or view.face or (view.hasSecondStage and view.hasThirdStage)) then
         return view
     end
+    -- Stop a partly built display from tracking auras.
+    for _, container in ipairs(view.containers) do pcall(container.SetEnabled, container, false) end
 end
 
 local function ShowBuffView(view, shown)
@@ -894,7 +959,7 @@ function addon.RefreshBuffDisplay()
         if not buffView then
             addon.db.showBuffDisplay = false
             buffToggle:SetChecked(false)
-            DEFAULT_CHAT_FRAME:AddMessage("AlexIra: o cliente não disponibilizou o visor nativo do buff.")
+            DEFAULT_CHAT_FRAME:AddMessage("AlexIra: " .. L.NO_NATIVE_BADGE)
         end
     end
     ShowBuffView(buffView, showBadge)
@@ -902,13 +967,24 @@ function addon.RefreshBuffDisplay()
     local nextIndicator
     if addon.db.preferBuffCount then
         local key = BuffViewKey(display.style, layout)
-        if nativeStyles[key] == nil then
-            nativeStyles[key] = CreateBuffDisplay(layout) or false
-            if not nativeStyles[key] then
-                DEFAULT_CHAT_FRAME:AddMessage("AlexIra: usando o indicador original até o visor nativo estar disponível.")
+        local failure = nativeFailures[key]
+        if not nativeStyles[key] and (not failure or (failure.tries < nativeMaxTries and GetTime() >= failure.retryAt)) then
+            nativeStyles[key] = CreateBuffDisplay(layout)
+            if nativeStyles[key] then
+                nativeFailures[key] = nil
+            else
+                if not failure then
+                    failure = { tries = 0 }
+                    nativeFailures[key] = failure
+                    DEFAULT_CHAT_FRAME:AddMessage("AlexIra: " .. L.NATIVE_FALLBACK)
+                end
+                failure.tries = failure.tries + 1
+                local delay = nativeRetryDelay * 2 ^ (failure.tries - 1)
+                failure.retryAt = GetTime() + delay
+                if failure.tries < nativeMaxTries then C_Timer.After(delay, addon.RefreshBuffDisplay) end
             end
         end
-        nextIndicator = nativeStyles[key] or nil
+        nextIndicator = nativeStyles[key]
     end
     if nativeIndicator ~= nextIndicator then ShowBuffView(nativeIndicator, false) end
     nativeIndicator = nextIndicator
@@ -931,10 +1007,44 @@ local function CheckOption(panel, label, x, y, setting, onChange)
     return check
 end
 
+-- The frame the twist sequence strip hangs under: the swing bar when it sits
+-- below a text panel, otherwise the indicator itself. Anchors work on hidden
+-- frames, so the strip keeps its place while the native display is shown.
+function addon.IndicatorBottom()
+    if not display or not display.face then return nil end
+    if not layouts[display.style].lightStages and addon.db.swingTimerPosition == "below" then
+        return swingBar
+    end
+    return display.face
+end
+
+-- Shared with Twist.lua, which adds its section to this panel.
+addon.ui = { Label = Label, Button = Button, Dropdown = Dropdown }
+
+-- How many Echo stacks each seal needs before the swap alert.
+local function BuildSwapOption(panel)
+    local dropdown = Dropdown(panel, 220, 270, -463)
+    dropdown:OverrideText(L.SWAP_MENU)
+    dropdown:SetupMenu(function(_, menu)
+        for _, seal in ipairs(addon.seals) do
+            if seal.echo then
+                local choices = menu:CreateButton(addon.SealName(seal))
+                for count = 1, addon.maxStacks do
+                    choices:CreateRadio(count == 1 and L.STACK_ONE or string.format(L.STACK_MANY, count), function(value)
+                        return addon.db.swapAt[seal.echo] == value
+                    end, function(value)
+                        addon.db.swapAt[seal.echo] = value
+                    end, count)
+                end
+            end
+        end
+    end)
+end
+
 local function BuildOptions(isPaladin)
     local panel = CreateFrame("Frame")
     Label(panel, "GameFontNormalHuge", "AlexIra", 24, -22)
-    Label(panel, "GameFontHighlight", "Selecione um selo para configurar seus três alertas.", 24, -58)
+    Label(panel, "GameFontHighlight", L.SUBTITLE, 24, -58)
     BuildSwingAppearance(panel)
     BuildVolumeOption(panel)
 
@@ -970,7 +1080,7 @@ local function BuildOptions(isPaladin)
             local icon = button:CreateTexture(nil, "ARTWORK")
             icon:SetSize(19, 19)
             icon:SetPoint("LEFT", 7, 0)
-            icon:SetTexture(SealTexture(seal))
+            addon.SetSealIcon(icon, seal)
             button.label = Label(button, "GameFontHighlight", addon.SealName(seal), 34, -8)
             button.label:SetWidth(153)
             button.label:SetWordWrap(false)
@@ -981,13 +1091,13 @@ local function BuildOptions(isPaladin)
 
     for count = 1, addon.maxStacks do
         local y = -231 - (count - 1) * 35
-        Label(panel, "GameFontHighlight", count == 1 and "1 acúmulo" or count .. " acúmulos", 24, y - 6)
+        Label(panel, "GameFontHighlight", count == 1 and L.STACK_ONE or string.format(L.STACK_MANY, count), 24, y - 6)
         local dropdown = Dropdown(panel, 222, 122, y)
         dropdown:SetupMenu(function(_, menu)
             local choices = addon.db.sounds[selectedSeal.echo]
             menu:SetScrollMode(280)
             for _, sound in ipairs(addon.sounds) do
-                menu:CreateRadio(sound.name, function(id)
+                menu:CreateRadio(L[sound.name], function(id)
                     return choices[count] == id
                 end, function(id)
                     choices[count] = id
@@ -995,7 +1105,7 @@ local function BuildOptions(isPaladin)
             end
         end)
         soundMenus[count] = dropdown
-        Button(panel, "Testar", 68, 354, y, function()
+        Button(panel, L.TEST, 68, 354, y, function()
             preview = { seal = selectedSeal, count = count, expires = GetTime() + 4 }
             display.readySince = nil
             addon.PlayAlert(selectedSeal, count)
@@ -1006,17 +1116,17 @@ local function BuildOptions(isPaladin)
 
     local move = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
     move:SetPoint("TOPLEFT", 21, -327)
-    Label(panel, "GameFontHighlight", "Mover indicador", 52, -337)
+    Label(panel, "GameFontHighlight", L.MOVE_INDICATOR, 52, -337)
     move:SetScript("OnClick", function(self)
         moving = self:GetChecked()
         display:EnableMouse(moving)
         addon.Render()
     end)
-    Button(panel, "Restaurar posição", 146, 180, -331, ResetPosition)
+    Button(panel, L.RESET_POSITION, 146, 180, -331, ResetPosition)
     BuildStyleOption(panel)
     BuildOpacityOption(panel)
 
-    CheckOption(panel, "Mostrar timer de ataque branco", 21, -429, "showSwingTimer", function()
+    CheckOption(panel, L.SHOW_SWING, 21, -429, "showSwingTimer", function()
         if addon.db.showSwingTimer then
             if layouts[display.style].lightStages and addon.db.swingTimerPosition ~= "free" then
                 addon.db.swingTimerPosition = "free"
@@ -1029,10 +1139,12 @@ local function BuildOptions(isPaladin)
         end
     end)
     if isPaladin then
-        buffToggle = CheckOption(panel, "Mostrar buff separado", 267, -429, "showBuffDisplay", addon.RefreshBuffDisplay)
-        CheckOption(panel, "Buff nativo no indicador", 21, -460, "preferBuffCount", addon.RefreshBuffDisplay)
-        CheckOption(panel, "Som de 3 sem espera", 267, -460, "instantMaxAlert")
+        buffToggle = CheckOption(panel, L.SHOW_BADGE, 267, -429, "showBuffDisplay", addon.RefreshBuffDisplay)
+        CheckOption(panel, L.NATIVE_BUFF, 21, -460, "preferBuffCount", addon.RefreshBuffDisplay)
+        BuildSwapOption(panel)
     end
+    BuildLanguageOption(panel)
+    if isPaladin and addon.CreateTwistSection then addon.CreateTwistSection(panel, -502) end
     panel:SetScript("OnHide", function()
         FinishSwingMove()
         swingPreviewUntil = 0
